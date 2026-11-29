@@ -1,4 +1,5 @@
 import { W2Client } from '../backends/raw/w2-client';
+import { ProxyService } from './proxy-service';
 import { CliError } from '../output/errors';
 
 export type InstanceRuntimeStatus = 'running' | 'stopped' | 'unknown';
@@ -43,9 +44,11 @@ function inferRunningFromOutput(out: string): InstanceRuntimeStatus {
 
 export class InstanceService {
   private readonly w2: W2Client;
+  private readonly proxy: ProxyService;
 
-  constructor(w2Client?: W2Client) {
+  constructor(w2Client?: W2Client, proxyService?: ProxyService) {
     this.w2 = w2Client ?? new W2Client();
+    this.proxy = proxyService ?? new ProxyService(this.w2);
   }
 
   async status(instanceId?: string): Promise<InstanceStatus> {
@@ -75,10 +78,24 @@ export class InstanceService {
     return res;
   }
 
+  /**
+   * Stop the Whistle instance and, critically, release the system proxy.
+   *
+   * Consistency guarantee: if the OS system proxy points at a local Whistle,
+   * stopping the service MUST also disable that proxy. Otherwise every app on
+   * the machine is left talking to a dead port (connection refused), which
+   * looks like unrelated breakage across all network software.
+   */
   async stop(instanceId?: string) {
     const res = await this.w2.stop({ instanceId });
     ensureW2Available(res);
-    return res;
+
+    // Release the proxy after the service is down. Doing this even when `w2 stop`
+    // reported a non-zero exit is intentional: a half-stopped service still
+    // leaves a dead port behind, so the proxy must not keep pointing at it.
+    const proxyRelease = await this.proxy.releaseSystemProxyIfStale(instanceId);
+
+    return { ...res, proxyRelease };
   }
 
   async restart(instanceId?: string, port?: number) {
