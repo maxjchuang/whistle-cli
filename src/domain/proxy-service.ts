@@ -1,4 +1,5 @@
 import { W2Client } from '../backends/raw/w2-client';
+import { readSystemProxy, describeSystemProxy } from '../backends/raw/system-proxy';
 import { CliError } from '../output/errors';
 
 export type ProxyMode = 'system' | 'env';
@@ -15,6 +16,12 @@ export interface ProxyStatus {
     no_proxy?: string;
   };
   active: boolean;
+  /** Host/port the OS currently reports as its proxy, when one is enabled. */
+  current?: {
+    host: string | null;
+    port: number | null;
+    description: string;
+  };
   raw?: {
     stdout: string;
     stderr: string;
@@ -59,19 +66,25 @@ export class ProxyService {
     return 'system';
   }
 
+  /**
+   * Returns the port the OS system proxy currently points at, or null when no
+   * system proxy is enabled.
+   *
+   * NOTE: This is deliberately read-only. The previous implementation ran
+   * `w2 proxy` (no args), which *configures* the system proxy instead of
+   * reporting it — so merely inspecting state silently re-enabled the proxy.
+   */
   async currentSystemProxyPort(instanceId?: string): Promise<number | null> {
-    const res = await this.w2.proxyStatus({ instanceId });
-    ensureW2Available(res);
-    const merged = `${res.stdout}\n${res.stderr}`;
-    // Best-effort parse for outputs like: "127.0.0.1:8899" or "localhost:8899".
-    const m = merged.match(/\b(?:localhost|127\.0\.0\.1|\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})\b/);
-    if (!m?.[1]) return null;
-    const port = Number(m[1]);
-    if (!Number.isFinite(port)) return null;
-    return port;
+    // Retained for API compatibility; the OS read does not need an instance id.
+    void instanceId;
+    const snap = await readSystemProxy();
+    if (!snap.enabled) return null;
+    return snap.port;
   }
 
   async status(expectedHost: string, expectedPort: number, instanceId?: string): Promise<ProxyStatus> {
+    // Retained for API compatibility; system-proxy reads do not need an instance id.
+    void instanceId;
     const mode = this.detectMode();
     if (mode === 'env') {
       return {
@@ -86,16 +99,19 @@ export class ProxyService {
       };
     }
 
-    const res = await this.w2.proxyStatus({ instanceId });
-    ensureW2Available(res);
-    const merged = `${res.stdout}\n${res.stderr}`;
-    const expected = `${expectedHost}:${expectedPort}`;
-    const active = res.exitCode === 0 && merged.includes(expected);
+    // Read-only: query the OS rather than `w2 proxy` (which mutates state).
+    const snap = await readSystemProxy();
+    const active = snap.enabled && snap.port === expectedPort;
     return {
       mode,
       expected: { host: expectedHost, port: expectedPort },
       active,
-      raw: { stdout: res.stdout, stderr: res.stderr },
+      current: {
+        host: snap.host,
+        port: snap.port,
+        description: describeSystemProxy(snap),
+      },
+      raw: snap.raw ? { stdout: snap.raw, stderr: '' } : undefined,
     };
   }
 
@@ -125,6 +141,70 @@ export class ProxyService {
       });
     }
     return res;
+  }
+
+  /**
+   * Disable the system proxy only when it currently points at a local Whistle
+   * instance. This is the consistency guarantee used when Whistle is stopped:
+   * a stale system proxy pointing at a dead port breaks *every* app on the
+   * machine, so stopping the service must also release the proxy.
+   *
+   * Returns what actually happened so callers can report it honestly.
+   */
+  async releaseSystemProxyIfStale(instanceId?: string): Promise<{
+    released: boolean;
+    reason: string;
+    previous?: { host: string | null; port: number | null; description: string };
+    result?: { stdout: string; stderr: string; exitCode: number; durationMs: number };
+  }> {
+    const snap = await readSystemProxy();
+
+    if (!snap.enabled) {
+      return { released: false, reason: 'system proxy already disabled' };
+    }
+
+    const previous = {
+      host: snap.host,
+      port: snap.port,
+      description: describeSystemProxy(snap),
+    };
+
+    // Only release proxies that point at loopback: those are Whistle's own.
+    // A user's corporate/LAN proxy must never be touched by us.
+    if (!snap.loopback) {
+      return {
+        released: false,
+        reason: `system proxy points at non-loopback host (${previous.description}); leaving it untouched`,
+        previous,
+      };
+    }
+
+    const res = await this.offSystemProxy(instanceId);
+
+    // Verify the release actually took effect; a silent failure here is exactly
+    // the bug that leaves the machine with a broken proxy.
+    const after = await readSystemProxy();
+    if (after.enabled) {
+      throw new CliError({
+        code: 'UNSUPPORTED_OPERATION',
+        message: 'Failed to disable system proxy while stopping Whistle',
+        reason: `system proxy still enabled at ${describeSystemProxy(after)} after \`w2 proxy 0\``,
+        suggested_fix:
+          'Disable the system proxy manually (System Settings > Network > Proxies) or run `whistle-cli proxy off --apply`.',
+      });
+    }
+
+    return {
+      released: true,
+      reason: 'system proxy pointed at local Whistle; disabled',
+      previous,
+      result: {
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: res.exitCode,
+        durationMs: res.durationMs,
+      },
+    };
   }
 
   envSetGuide(expectedHost: string, expectedPort: number): { instruction: string; suggested_fix: string } {

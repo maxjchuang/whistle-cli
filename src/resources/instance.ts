@@ -109,7 +109,10 @@ export function registerInstanceResource(program: Command): void {
           { resource: 'instance', action, instance: resolved },
           pav,
           {
-            preview: async () => ({ will_run: 'w2 stop' }),
+            preview: async () => ({
+              will_run: 'w2 stop',
+              will_also: 'release system proxy if it points at local Whistle',
+            }),
             apply: async () => {
               const res = await service.stop(resolved.id);
               return {
@@ -118,6 +121,7 @@ export function registerInstanceResource(program: Command): void {
                   stderr: res.stderr,
                   exitCode: res.exitCode,
                   durationMs: res.durationMs,
+                  proxy_release: res.proxyRelease,
                 },
               };
             },
